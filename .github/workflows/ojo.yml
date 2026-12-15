@@ -1,0 +1,72 @@
+name: miu-ojo
+# Ojo distribuido MIU: salud diaria de endpoints publicos del ecosistema.
+# Sin secretos: solo curl publico + issue si algo cae.
+on:
+  schedule:
+    - cron: "17 13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: miu-ojo
+  cancel-in-progress: false
+
+jobs:
+  ojo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checks de salud (endpoints publicos verificados vivos 2026-12-15)
+        id: checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fallos=""
+          check() {
+            nombre="$1"; url="$2"
+            # api.github.com sin auth comparte el rate-limit anonimo de la IP
+            # del runner (403 espurio en javier19051997, run 49593208180):
+            # autenticar solo ese host con el token efimero del propio job.
+            extra=()
+            case "$url" in
+              https://api.github.com/*)
+                extra=(-H "Authorization: Bearer $GH_TOKEN"
+                       -H 'Accept: application/vnd.github+json') ;;
+            esac
+            # 3 intentos: un timeout transitorio (Zenodo 30 s, run 49600506401)
+            # no es endpoint caido. Sin `|| echo 000`: curl ya imprime 000 y
+            # el echo lo duplicaba (000000).
+            codigo=000
+            for intento in 1 2 3; do
+              codigo=$(curl -s -o /dev/null -w '%{http_code}' -L --max-time 20 \
+                -H 'User-Agent: miu-ojo' "${extra[@]}" "$url" || true)
+              [ -n "$codigo" ] || codigo=000
+              [ "$codigo" = "200" ] && break
+              [ "$intento" -lt 3 ] && sleep 5
+            done
+            echo "$nombre $url -> $codigo"
+            if [ "$codigo" != "200" ]; then
+              fallos="${fallos}- ${nombre}: ${url} -> HTTP ${codigo}\n"
+            fi
+          }
+          check "HF modelo operativo v3" "https://huggingface.co/api/models/Fran393/miu-alma-3b-operativo-v3"
+          check "Zenodo libro MIU-IFT v13.4" "https://zenodo.org/api/records/24959648"
+          check "GitHub Jaime393" "https://api.github.com/users/Jaime393"
+          if [ -n "$fallos" ]; then
+            printf 'FALLOS:\n%b' "$fallos"
+            titulo="miu-ojo: endpoint caido $(date -u +%F)"
+            existentes=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+              --search "miu-ojo: endpoint caido in:title" --json number --jq 'length')
+            if [ "$existentes" = "0" ]; then
+              printf 'El ojo diario detecto endpoints publicos sin HTTP 200:\n\n%b\nCorrida: %s/%s/actions/runs/%s\n' \
+                "$fallos" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > /tmp/issue.md
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$titulo" --body-file /tmp/issue.md
+            else
+              echo "Ya hay issue abierto de ojo; no duplicar."
+            fi
+            exit 1
+          fi
+          echo "Todos los endpoints responden 200."
